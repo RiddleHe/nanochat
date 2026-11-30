@@ -24,12 +24,13 @@ CONTROLS = [
     (list(range(12, 23)), 4260562944, 1420182016, 8752),
     (list(range(1, 22, 4)), 4508651520, 1502880768, 8270),
     (list(range(3, 20, 4)), 4488198144, 1496063488, 8308),
+    (list(range(3, 24, 4)), 4430794752, 1476928512, 8416),
 ]
 
 
 def test_s_and_l_controls_partition_interleaved_targets():
     interleaved = set(CONTROLS[0][0])
-    short, long = map(lambda control: set(control[0]), CONTROLS[2:])
+    short, long = map(lambda control: set(control[0]), CONTROLS[2:4])
     assert short == {i for i in interleaved if i % 4 != 3}
     assert long == {i for i in interleaved if i % 4 == 3}
     assert short.isdisjoint(long) and short | long == interleaved
@@ -127,7 +128,7 @@ def test_normalized_control_gradients_cache_and_checkpoint(targets, training_flo
         cached = torch.cat([model(tokens[:, :4], kv_cache=cache),
                             model(tokens[:, 4:8], kv_cache=cache),
                             model(tokens[:, 8:], kv_cache=cache)], dim=1)
-        assert cache.get_pos() == 9  # Final ordinary layer advances exactly once.
+        assert cache.get_pos() == 9  # Final attention layer advances once, including when selected.
         torch.testing.assert_close(cached, full, atol=2e-6, rtol=2e-4)
         restored = Model(Config(**json.loads(json.dumps(asdict(config)))))
         restored.init_weights()

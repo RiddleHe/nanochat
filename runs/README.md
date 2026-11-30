@@ -71,6 +71,11 @@ counts, parameter counts, FLOPs, and resolved training horizons differ. Give
 each frozen run a descriptive `--run-dir`:
 its basename becomes the model tag used for checkpoint directories and log names.
 
+`single_qk_norm_input_l_only_6.sh` extends the five-L control to all six L
+layers (indices 3,7,11,15,19,23), including the final attention layer. It retains
+SSSL and all other five-L settings; the unchanged FLOP budget resolves to 8,416
+steps. The single-head final layer also advances the inference KV cache.
+
 The all-L window comparison uses `gpt_base_no_embed_norm_all_l.sh` and
 `single_qk_norm_input_interleaved_11_all_l.sh`. Their shared
 `common_all_l.json` differs from `common.json` only in `window-pattern: "L"`;
