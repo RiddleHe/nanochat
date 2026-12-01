@@ -72,8 +72,11 @@ class WeightedLoop(GPTLoopSelect):
             x = F.rms_norm(loop_entrance.float(), (self.config.n_embd,))
             return F.linear(x, self.selector_weight.float(), self.selector_bias[loop].float())
 
+    def gates_from_scores(self, scores):
+        return weighted_topk(scores, self.config.select_k)
+
     def selection_gates(self, loop_entrance, loop):
-        return weighted_topk(self.selection_scores(loop_entrance, loop), self.config.select_k)
+        return self.gates_from_scores(self.selection_scores(loop_entrance, loop))
 
     def _run_blocks(self, x, cos_sin, kv_cache, collect_stats):
         if kv_cache is not None and kv_cache.n_layers != self.cache_layers:
@@ -82,7 +85,7 @@ class WeightedLoop(GPTLoopSelect):
         positions = x.shape[0] * x.shape[1]
         for loop in range(self.config.num_loops):
             scores = self.selection_scores(x, loop)
-            gates = weighted_topk(scores, self.config.select_k)
+            gates = self.gates_from_scores(scores)
             if collect_stats:
                 counts.append((gates.detach() > 0).float().sum((0, 1)))
                 probabilities.append(scores.softmax(-1).sum((0, 1)))
