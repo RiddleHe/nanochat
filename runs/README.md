@@ -76,6 +76,14 @@ layers (indices 3,7,11,15,19,23), including the final attention layer. It retain
 SSSL and all other five-L settings; the unchanged FLOP budget resolves to 8,416
 steps. The single-head final layer also advances the inference KV cache.
 
+`single_qk_current_l_only_6.sh` is the matched value-source control: at the same
+six L targets, values are `RMSNorm(current residual)` instead of `RMSNorm(Emb)`.
+It uses `gpt_base_single_qk_current_no_embed_norm`, retains one Q/K head, no W_v,
+W_o and the learned output scalar, and has the same parameter count and
+8,416-step estimated-FLOP horizon. The ordinary block pre-norm supplies the
+values; omit `--norm-value-input`, which controls the Emb branch and is rejected
+by this model. All other six-L recipe settings are unchanged.
+
 The all-L window comparison uses `gpt_base_no_embed_norm_all_l.sh` and
 `single_qk_norm_input_interleaved_11_all_l.sh`. Their shared
 `common_all_l.json` differs from `common.json` only in `window-pattern: "L"`;

@@ -106,10 +106,12 @@ class SingleQKEmbeddingAttention(nn.Module):
 
 
 class GPTBaseSingleQKEmbedNoEmbedNorm(GPTBasePooledQKEmbedNoEmbedNorm):
+    attention_class = SingleQKEmbeddingAttention
+
     def __init__(self, config, pad_vocab_size_to=64):
         super().__init__(config, pad_vocab_size_to)
         for i in config.pooled_qk_target_layers:
-            self.transformer.h[i].attn = SingleQKEmbeddingAttention(config, i, self.window_sizes[i])
+            self.transformer.h[i].attn = self.attention_class(config, i, self.window_sizes[i])
 
     @torch.no_grad()
     def init_weights(self):
