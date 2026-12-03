@@ -1,44 +1,43 @@
-![nanochat logo](dev/nanochat_rl.png)
-
-This repo hosts two distinct training frameworks that are both extremely hackable: `nanochat/` manages pretraining runs for architecture ablations, and `nanorl/` manages RL runs for objective-function ablations. Forked from [karpathy/nanochat](https://github.com/karpathy/nanochat).
-
 # nanochat
 
-## How to add a new architecture
+## Overview
 
-Define the model and configuration in `nanochat/model/`, reusing a base class
-where its behavior matches the variant. Register the config/model pair in
-`nanochat/model_registry.py`; training selects it with `--model-type`, and
-checkpoint metadata records that choice for evaluation. Small compatible options
-can remain config flags; distinct architectures can have their own modules.
+Architecture experiments on [karpathy/nanochat](https://github.com/karpathy/nanochat).
+Train a model, change its architecture, and compare validation bits per byte
+(BPB; lower is better) against **`gpt_base_no_embed_norm`** under a fixed
+estimated training FLOP budget.
 
-Explicitly handle initialization after meta allocation, optimizer membership,
-FLOP estimates, cached inference, and checkpoint compatibility. Merely declaring
-a parameter does not guarantee the correct optimizer group or initialization.
-Add checks for the variant's equations and these interfaces.
+The canonical baseline is a pre-norm decoder Transformer with raw token
+embeddings entering the residual stream, RoPE, QK normalization, squared-ReLU
+MLPs, and untied embedding/output weights. It has no initial embedding RMSNorm,
+value-embedding tables, residual/x0 lambdas, or embedding smear.
 
-## How to train and evaluate the model
+| Canonical protocol | Value |
+|---|---|
+| Baseline | `gpt_base_no_embed_norm` |
+| Layers / width / heads | 24 / 1,536 / 12 |
+| Context / attention windows | 2,048 / SSSL |
+| Vocabulary | 32,768 |
+| Precision / seed | BF16 / 42 |
+| Global tokens per optimizer step | 1,048,576 |
+| Estimated training FLOP budget | 3.91 × 10¹⁹ |
+| Validation interval / tokens | 50 steps / 41,943,040 |
+| Checkpoints | Every 1,000 steps and at completion |
 
-For BoV comparisons, follow the [training preparation guide](runs/README.md):
-select the canonical recipe, prepare a frozen run, then check/test/launch through
-its generated launcher. The guide also states which functionality is on master
-and which remains on `research/bank_of_values`.
+Settings: [common.json](runs/bov/d24_f3p91e19/common.json).
+Keep the dataset, tokenizer, optimizer, and evaluation settings matched between
+runs. Resolve each model's step count from its FLOP estimate; keep the global
+token batch fixed when changing GPU count or device microbatch.
+The baseline resolves to 7,809 steps with the reference vocabulary.
+The FLOP budget is an estimate of model computation, not measured runtime.
 
-Pretraining is launched from `scripts/base_train.py` via `torchrun`, which handles distributed setup, the learning-rate schedule, gradient accumulation, and periodic validation. For ablation studies, `runs/ablations.sh` wraps a batch of variants at the depth-appropriate compute budget (FLOPs defaults baked in for d12 and d24), automatically picks a sensible total batch size, and writes results into a depth-specific results folder. Variants whose checkpoint already exists in that folder are skipped, so a new variant slots in alongside the principled set without re-training the others. Validation bits-per-byte is logged throughout training and the per-variant curves get aggregated into a single CSV for direct comparison.
+The setup below creates a fresh baseline comparison using ClimbMix. Comparing
+against a historical run requires that run's dataset and tokenizer.
 
-Evaluation runs after training via `scripts/base_eval.py`. It scores the model on the DCLM CORE suite — 21 in-context-learning tasks defined in `configs/core.yaml` using prompt fixtures from `eval_bundle/` — by either picking the highest-log-probability answer (multiple choice) or generating a short answer and matching exactly (language modeling). Output lands as one CSV per model with per-task raw accuracy and a centered score that subtracts each task's random-guessing baseline, plus a single CORE aggregate that averages the centered scores.
+License: [MIT](LICENSE).
 
-# nanoRL
-
-## How to add a new objective function
-
-Add a function to `nanorl/loss.py` and register it in the `ALGORITHMS` dictionary. The function receives the current and reference log-probabilities, rewards, and any extra kwargs, and returns a scalar loss. If the objective requires a non-standard advantage estimator (e.g. token-level instead of trajectory-level), extend `compute_advantages` with a matching branch.
-
-## How to train the model
-
-Training is driven by the script under `nanorl/runs/`, which launches a vLLM rollout worker for fast batched sampling and a separate `torchrun` trainer; the two stay strictly in sync so every step's rollouts come from the just-checkpointed weights. See `knowledge/rl_training.md` for the longer guide.
-
-# Cite
+<details>
+<summary>Citation</summary>
 
 ```bibtex
 @misc{nanochat-arch,
@@ -48,20 +47,185 @@ Training is driven by the script under `nanorl/runs/`, which launches a vLLM rol
   publisher = {GitHub},
   url = {https://github.com/RiddleHe/nanochat}
 }
-```
 
-This fork is based on:
-
-```bibtex
 @misc{nanochat,
   author = {Andrej Karpathy},
-  title = {nanochat: The best ChatGPT that \$100 can buy},
+  title = {nanochat: The best ChatGPT that $100 can buy},
   year = {2025},
   publisher = {GitHub},
   url = {https://github.com/karpathy/nanochat}
 }
 ```
 
-## License
+</details>
 
-MIT
+## Model definition
+
+**Canonical baseline** — [gpt_base_no_embed_norm.py](nanochat/model/gpt_base_no_embed_norm.py)
+
+```python
+from nanochat.model_registry import get_model
+
+Config, Model = get_model("gpt_base_no_embed_norm")
+config = Config(
+    n_layer=24, n_embd=1536, n_head=12, n_kv_head=12,
+    sequence_len=2048, vocab_size=32768, window_pattern="SSSL",
+)
+```
+
+**Registry** — [model_registry.py](nanochat/model_registry.py)
+
+```python
+from nanochat.model.gpt_base import GPTBaseConfig
+from nanochat.model.gpt_base_no_embed_norm import GPTBaseNoEmbedNorm
+
+# Existing registration:
+MODELS["gpt_base_no_embed_norm"] = (GPTBaseConfig, GPTBaseNoEmbedNorm)
+```
+
+**Add a model** — example: restore the initial embedding RMSNorm.
+
+```python
+# nanochat/model/gpt_my_model.py
+from nanochat.model.gpt_base import GPTBase
+
+# GPTBase includes the initial embedding RMSNorm.
+class GPTMyModel(GPTBase):
+    pass
+```
+
+```python
+# nanochat/model_registry.py — add after the existing MODELS definition
+from nanochat.model.gpt_my_model import GPTMyModel
+
+MODELS["my_model"] = (GPTBaseConfig, GPTMyModel)
+```
+
+```python
+# For other architectures, update the inherited interfaces as needed:
+# init_weights()
+# setup_optimizer(...)
+# estimate_flops()
+# num_scaling_params()
+# forward(idx, targets=None, kv_cache=None, loss_reduction="mean")
+# Add architecture, initialization, optimizer, cache, and checkpoint checks.
+```
+
+## Canonical training and setup
+
+Frozen research runs: [prepare, check, and launch](runs/README.md).
+
+### Environment
+
+```bash
+git clone --branch research/bank_of_values https://github.com/RiddleHe/nanochat.git
+cd nanochat
+
+# Install uv if needed.
+curl -LsSf https://astral.sh/uv/install.sh | sh
+export PATH="$HOME/.local/bin:$PATH"
+
+uv sync --extra gpu --group dev
+source .venv/bin/activate
+
+export PYTHON="$PWD/.venv/bin/python"
+export NANOCHAT_BASE_DIR="$HOME/.cache/nanochat-d24-comparison"
+export OMP_NUM_THREADS=1
+mkdir -p "$NANOCHAT_BASE_DIR/manifests"
+```
+
+### Dataset and tokenizer — once for both models
+
+```bash
+python -m nanochat.dataset -n 170
+python -m scripts.tok_train --vocab-size 32768
+python -m scripts.tok_eval
+```
+
+### Model checks
+
+```bash
+python -m pytest tests/test_smear_removal.py tests/test_gpt_base_no_embed_norm.py
+```
+
+### Preview the canonical baseline
+
+```bash
+bash runs/bov/d24_f3p91e19/gpt_base_no_embed_norm.sh \
+  --gpu-count 2 --device-batch-size 4 --dry-run
+```
+
+### Train the baseline
+
+```bash
+# Select two available GPUs. Use fresh run IDs for repeated comparisons.
+# Manifests record source hashes; preserve matching source and environment separately.
+nvidia-smi
+export CUDA_VISIBLE_DEVICES=0,1
+export BASELINE_RUN="baseline_$(date -u +%Y%m%dT%H%M%SZ)"
+export VARIANT_RUN="embed_norm_$(date -u +%Y%m%dT%H%M%SZ)"
+
+bash runs/bov/d24_f3p91e19/gpt_base_no_embed_norm.sh \
+  --gpu-count 2 --device-batch-size 4 \
+  --run-id "$BASELINE_RUN" \
+  --manifest "$NANOCHAT_BASE_DIR/manifests/$BASELINE_RUN.json" \
+  --launch
+```
+
+### Train the built-in embedding-norm comparison
+
+```bash
+# Run after the baseline finishes; reuse its environment, data, and tokenizer.
+bash runs/bov/d24_f3p91e19/gpt_base.sh \
+  --gpu-count 2 --device-batch-size 4 \
+  --run-id "$VARIANT_RUN" \
+  --manifest "$NANOCHAT_BASE_DIR/manifests/$VARIANT_RUN.json" \
+  --launch
+```
+
+### Compare validation BPB against training FLOPs
+
+```bash
+python scripts/inspect/visualize_val_bpb.py \
+  --logs \
+    "$NANOCHAT_BASE_DIR/arch_d24/${BASELINE_RUN}_train.log" \
+    "$NANOCHAT_BASE_DIR/arch_d24/${VARIANT_RUN}_train.log" \
+  --labels gpt_base_no_embed_norm gpt_base \
+  --output "$NANOCHAT_BASE_DIR/comparison.png"
+```
+
+### Train your registered model
+
+```bash
+# After adding my_model in the Model definition section:
+export CUSTOM_RUN="my_model_$(date -u +%Y%m%dT%H%M%SZ)"
+
+python runs/lib/pretrain.py \
+  --recipe runs/bov/d24_f3p91e19/common.json \
+  --model-type my_model --tag-prefix my_model \
+  --gpu-count 2 --device-batch-size 4 \
+  --run-id "$CUSTOM_RUN" --dry-run
+
+python runs/lib/pretrain.py \
+  --recipe runs/bov/d24_f3p91e19/common.json \
+  --model-type my_model --tag-prefix my_model \
+  --gpu-count 2 --device-batch-size 4 \
+  --run-id "$CUSTOM_RUN" \
+  --manifest "$NANOCHAT_BASE_DIR/manifests/$CUSTOM_RUN.json" \
+  --launch
+```
+
+### Outputs
+
+```text
+$NANOCHAT_BASE_DIR/
+├── manifests/<run-id>.json
+├── arch_d24/<run-id>_train.log
+├── base_checkpoints/<run-id>/
+└── comparison.png
+```
+
+```bash
+# Inspect a run from another terminal.
+tail -f "$NANOCHAT_BASE_DIR/arch_d24/${BASELINE_RUN}_train.log"
+```
