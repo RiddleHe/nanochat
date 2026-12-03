@@ -123,7 +123,10 @@ cd nanochat
 curl -LsSf https://astral.sh/uv/install.sh | sh
 export PATH="$HOME/.local/bin:$PATH"
 
-uv sync --extra gpu --group dev
+# Create your own .venv from pyproject.toml, uv.lock, and .python-version.
+# The installed environment is local to this checkout and is not included in Git.
+# GPU training requires compatible NVIDIA hardware and drivers.
+uv sync --locked --extra gpu --group dev
 source .venv/bin/activate
 
 export PYTHON="$PWD/.venv/bin/python"
