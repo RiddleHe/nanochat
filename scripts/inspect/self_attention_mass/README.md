@@ -1,5 +1,63 @@
 # Target-layer self-attention
 
+## Full-validation baseline and six-L + Emb first/median attention
+
+`collect_first_median.py` measures every layer of the completed baseline without
+embedding norm or six-L normalized Emb model. It uses the training run's frozen model code, checkpoint, tokenizer,
+and validation shard. Preparation freezes those inputs and probe code and builds
+a lossless document-order stream with one BOS/document, nonoverlapping 2,048-token
+contexts, and the final partial context. No document-boundary mask is added.
+
+For each query/head, record `P(key=0 | query)` and the median probability across
+visible real keys. First-key probability is zero outside the sliding window;
+masked keys are excluded from the median. Even medians average the two middle
+probabilities, not logits. Include query position zero. Average queries and heads
+within each sequence, then weight sequences equally (including the final partial
+context). Position zero is the context's first token, not necessarily BOS.
+
+The normal BF16 forward is observed: ordinary layers use FP32 QK analysis with
+native FA3 LSE; single-head layers use their native BF16 QK product. Medians are
+exact order statistics of those measured probabilities. FP64 accumulation produces
+two values per sequence/layer, with 12 heads at S layers and one at the six L
+layers for six-L + Emb; baseline has 12 heads at every layer. Head counts and
+windows come from the loaded attention modules. Collection skips only the unused vocabulary readout after all layers.
+No attention matrices are persisted. This measures first-position attention,
+not a learned zero-value sink.
+
+```bash
+python -m scripts.inspect.self_attention_mass.collect_first_median prepare \
+  --training-run /absolute/completed/six_l_training_run \
+  --run-dir /absolute/new/analysis_run --gpu 2
+# Run collection from analysis_run/code with the same Python environment:
+python -m scripts.inspect.self_attention_mass.collect_first_median collect \
+  --run-dir /absolute/new/analysis_run --limit-sequences 8
+python -m scripts.inspect.self_attention_mass.collect_first_median collect \
+  --run-dir /absolute/new/analysis_run
+python -m scripts.inspect.self_attention_mass.plot_first_median \
+  --run-dir /absolute/new/analysis_run --output-dir /absolute/visualization_directory
+```
+
+Preparation selects an idle GPU; collection rechecks it and holds the shared
+per-user GPU lock. Smoke and full measurements are separate. Completed batch
+files permit restart with the same batch size; source/input hashes are checked.
+Full-context and final-partial-context checks require bitwise-unchanged logits,
+mask correctness, finite bounded probabilities, and dense FP64 reference agreement
+within 3e-5. CPU reference tests are in `tests/test_first_median_attention.py`.
+Coverage checks require every sequence exactly once and the complete token count.
+For the baseline comparison, pass its completed training run to `prepare` and
+`--tokens-from /absolute/completed/six_l_probe`. This copies the original token
+stream, document offsets, frequencies, and tokenization metadata only after
+checking the parent hashes and matching corpus, tokenizer, and context policy.
+The baseline final checkpoint is step 7,809 versus 8,416 for six-L + Emb at the
+same estimated training FLOP budget; this is not an equal-training-token comparison.
+The plot requires successful full collection and matching artifact hashes;
+it shows two layer curves with linear/log Y selection and no smoothing. Output
+names are `baseline-first-median-attention.html` and `six-l-first-median-attention.html`;
+the six L positions are labeled L for baseline and 1H for six-L + Emb. The plot
+is self-contained and requires no external chart-library download.
+
+## Sampled target-layer self-attention
+
 Probe GPTBaseScalarResQKVNoEmbedNorm checkpoint 7773 at the original vocabulary
 VO target layers: L9–15, L18, L21–23. Inputs are the saved 128 deterministic
 BOS-bestfit validation sequences of length 2048, including internal BOS tokens.

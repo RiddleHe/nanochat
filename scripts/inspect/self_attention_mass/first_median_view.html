@@ -1,0 +1,110 @@
+<section id="six-l-first-median" style="color-scheme:only dark;--foreground:CanvasText;color:var(--foreground)">
+  <style>
+    #six-l-first-median {display:grid;gap:calc(var(--font-size-base) * .5)}
+    #six-l-first-median .attention-plot {display:block;width:100%;height:340px}
+    #six-l-first-median .attention-plot text {fill:var(--foreground)}
+    #six-l-first-median .attention-grid {stroke:var(--foreground);stroke-opacity:.16;stroke-width:1}
+    #six-l-first-median .attention-line {fill:none;stroke-width:2;pointer-events:none}
+    #six-l-first-median .attention-first {stroke:var(--viz-series-1)}
+    #six-l-first-median .attention-median {stroke:var(--viz-series-2);stroke-dasharray:4 3}
+    #six-l-first-median .attention-swatch {width:24px;height:12px;vertical-align:middle}
+  </style>
+  <h3 data-title></h3>
+  <p class="text-small" data-labels></p>
+  <div class="viz-controls">
+    <label class="form-label">Y scale
+      <select class="form-select" data-scale>
+        <option value="linear">Linear</option>
+        <option value="log">Logarithmic</option>
+      </select>
+    </label>
+  </div>
+  <div data-viz-container></div>
+  <div class="viz-row text-small">
+    <span><svg class="attention-swatch" aria-hidden="true"><line x1="0" x2="24" y1="6" y2="6" class="attention-line attention-first" /></svg> First token</span>
+    <span><svg class="attention-swatch" aria-hidden="true"><line x1="0" x2="24" y1="6" y2="6" class="attention-line attention-median" /></svg> Median visible key</span>
+  </div>
+  <p class="text-small" data-population></p>
+  <script type="application/json" data-viz-chart data-state="linear">__LINEAR__</script>
+  <script type="application/json" data-viz-chart data-state="log">__LOG__</script>
+</section>
+<script>
+(() => {
+  const root = document.getElementById("six-l-first-median");
+  const config = JSON.parse(root.querySelector('[data-state="linear"]').textContent);
+  const control = root.querySelector("[data-scale]");
+  const container = root.querySelector("[data-viz-container]");
+  const rows = config.rows;
+  const targets = [...new Set(rows.filter(row => row.window === "L").map(row => row.layer))];
+  const singleHead = rows.some(row => row.heads === 1);
+  root.querySelector("[data-title]").textContent = config.title;
+  root.querySelector("[data-labels]").textContent = singleHead ? "1H = single-head L layer · zero-based layer indices" : "L = full-attention layer · 12 heads at every layer · zero-based layer indices";
+  const maxScore = Math.max(...rows.map(row => row.score));
+  const minScore = Math.min(...rows.map(row => row.score));
+  const upper = Math.ceil(maxScore * 1.1 / 10 ** Math.floor(Math.log10(maxScore))) * 10 ** Math.floor(Math.log10(maxScore));
+  const lower = minScore / 1.1;
+  root.querySelector("[data-population]").textContent = rows[0].query_tokens.toLocaleString() + " validation tokens · " + rows[0].sequences.toLocaleString() + " contexts · equal sequence weighting";
+  const ns = "http://www.w3.org/2000/svg";
+  const percent = value => (value * 100).toFixed(4) + "%";
+  let previousScale = "linear", frame = 0, lastWidth = 0;
+  function draw(animate = false) {
+    cancelAnimationFrame(frame);
+    const width = container.clientWidth || 320;
+    lastWidth = width;
+    const top = 40, bottom = 290;
+    const x = layer => 58 + (width - 82) * layer / 23;
+    const y = (value, scale) => bottom - (bottom - top) * (scale === "log"
+      ? (Math.log(value) - Math.log(lower)) / (Math.log(upper) - Math.log(lower)) : value / upper);
+    const svg = document.createElementNS(ns, "svg");
+    svg.setAttribute("class", "attention-plot text-small");
+    svg.setAttribute("viewBox", "0 0 " + width + " 340");
+    svg.setAttribute("role", "img");
+    svg.setAttribute("aria-label", config.title + ". Full-attention layers 3, 7, 11, 15, 19, and 23 are labeled " + (singleHead ? "1H." : "L."));
+    function add(tag, attrs, text) {
+      const element = document.createElementNS(ns, tag);
+      for (const [key, value] of Object.entries(attrs)) element.setAttribute(key, value);
+      if (text !== undefined) element.textContent = text;
+      svg.appendChild(element);
+      return element;
+    }
+    add("text", {x: 0, y: 14}, control.value === "log" ? "Attention probability · log scale" : "Attention probability");
+    const ticks = control.value === "log" ? [0, 1, 2, 3, 4].map(i => lower * (upper / lower) ** (i / 4)) : [0, 1, 2, 3, 4, 5].map(i => upper * i / 5);
+    for (const value of ticks) {
+      const py = y(value, control.value);
+      add("line", {x1: 58, x2: width - 24, y1: py, y2: py, class: "attention-grid"});
+      add("text", {x: 50, y: py, "text-anchor": "end", "dominant-baseline": "middle"}, (value * 100).toFixed(2) + "%");
+    }
+    for (const layer of targets) {
+      add("line", {x1: x(layer), x2: x(layer), y1: top, y2: bottom, class: "attention-grid"});
+      add("text", {x: x(layer), y: top - 9, "text-anchor": "middle"}, singleHead ? "1H" : "L");
+    }
+    for (const layer of [0, ...targets]) add("text", {x: x(layer), y: bottom + 20, "text-anchor": "middle"}, layer);
+    add("text", {x: (58 + width - 24) / 2, y: 334, "text-anchor": "middle"}, "Layer index");
+    const paths = ["First token", "Median visible key"].map((series, index) => ({
+      rows: rows.filter(row => row.series === series),
+      path: add("polyline", {class: "attention-line " + (index ? "attention-median" : "attention-first")})
+    }));
+    for (let layer = 0; layer < 24; layer++) {
+      const pair = rows.filter(row => row.layer === layer);
+      const half = (width - 82) / 46;
+      add("rect", {x: x(layer) - half, y: top, width: half * 2, height: bottom - top, fill: "transparent",
+        "data-tooltip": "Layer " + layer + " · " + pair[0].heads + " head(s) · " + pair[0].window + " | First token: " + percent(pair[0].score) + " | Median: " + percent(pair[1].score)});
+    }
+    container.replaceChildren(svg);
+    const from = previousScale, to = control.value;
+    const duration = animate && !matchMedia("(prefers-reduced-motion: reduce)").matches ? 180 : 0;
+    const start = performance.now();
+    function update(now) {
+      const progress = duration ? Math.min(1, (now - start) / duration) : 1;
+      for (const item of paths) item.path.setAttribute("points", item.rows.map(row =>
+        x(row.layer) + "," + (y(row.score, from) * (1 - progress) + y(row.score, to) * progress)).join(" "));
+      if (progress < 1) frame = requestAnimationFrame(update);
+    }
+    update(start);
+    previousScale = to;
+  }
+  control.addEventListener("change", () => draw(true));
+  new ResizeObserver(() => { if (container.clientWidth !== lastWidth) draw(); }).observe(container);
+  draw();
+})();
+</script>
