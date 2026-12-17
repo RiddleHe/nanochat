@@ -144,7 +144,7 @@ def main():
     parser.add_argument("--expect-all-flags-false", action="store_true")
     parser.add_argument("--norm-value-input", action="store_true")
     parser.add_argument("--sum-head-attention", action="store_true")
-    parser.add_argument("--attention-sink", action="store_true", help="Learned zero-value sink for normalized single-head embedding attention")
+    parser.add_argument("--attention-sink", action="store_true", help="Learned zero-value softmax sinks at target layers of supported models")
     parser.add_argument("--target-layers", type=int, nargs="+",
                         help="Explicit zero-based embedding-value target indices; default: ScalarRes depth mapping")
     parser.add_argument("--base-dir", default=os.environ.get("NANOCHAT_BASE_DIR"), required=not os.environ.get("NANOCHAT_BASE_DIR"))

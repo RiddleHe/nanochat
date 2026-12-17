@@ -242,6 +242,7 @@ from nanochat.model.gpt_base_pooled_qk_embed_no_embed_norm import GPTBasePooledQ
 from nanochat.model.gpt_base_head_scaled_embed_no_embed_norm import GPTBaseHeadScaledEmbedNoEmbedNormConfig, GPTBaseHeadScaledEmbedNoEmbedNorm
 from nanochat.model.gpt_base_single_qk_embed_no_embed_norm import GPTBaseSingleQKEmbedNoEmbedNormConfig, GPTBaseSingleQKEmbedNoEmbedNorm
 from nanochat.model.gpt_base_single_qk_current_no_embed_norm import GPTBaseSingleQKCurrentNoEmbedNormConfig, GPTBaseSingleQKCurrentNoEmbedNorm
+from nanochat.model.gpt_base_no_embed_norm_attention_sink import GPTBaseNoEmbedNormAttentionSinkConfig, GPTBaseNoEmbedNormAttentionSink
 from nanochat.model.gpt_base_single_qk_no_out_proj_no_embed_norm import GPTBaseSingleQKNoOutProjNoEmbedNormConfig, GPTBaseSingleQKNoOutProjNoEmbedNorm
 from nanochat.model.gpt_base_single_qk_value_proj_no_embed_norm import GPTBaseSingleQKValueProjNoEmbedNormConfig, GPTBaseSingleQKValueProjNoEmbedNorm
 from nanochat.model.gpt_base_split_embed_shared_out_no_embed_norm import GPTBaseSplitEmbedSharedOutNoEmbedNormConfig, GPTBaseSplitEmbedSharedOutNoEmbedNorm
@@ -257,6 +258,7 @@ MODELS = {
     # gpt_base.py family
     "gpt_base":                (GPTBaseConfig,             GPTBase),
     "gpt_base_no_embed_norm":  (GPTBaseConfig,             GPTBaseNoEmbedNorm),
+    "gpt_base_no_embed_norm_attention_sink": (GPTBaseNoEmbedNormAttentionSinkConfig, GPTBaseNoEmbedNormAttentionSink),
     "gpt_base_pooled_qk_embed_no_embed_norm": (GPTBasePooledQKEmbedNoEmbedNormConfig, GPTBasePooledQKEmbedNoEmbedNorm),
     "gpt_base_head_scaled_embed_no_embed_norm": (GPTBaseHeadScaledEmbedNoEmbedNormConfig, GPTBaseHeadScaledEmbedNoEmbedNorm),
     "gpt_base_single_qk_embed_no_embed_norm": (GPTBaseSingleQKEmbedNoEmbedNormConfig, GPTBaseSingleQKEmbedNoEmbedNorm),

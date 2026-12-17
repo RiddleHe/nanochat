@@ -168,19 +168,28 @@ def test_normalized_branch_cache_checkpoint_and_compile(targets):
         torch.testing.assert_close(out, logits, atol=2e-6, rtol=2e-4)
 
 
-def test_budget_excludes_sink_softmax_work_and_counts_parameters():
+@pytest.mark.parametrize('targets,flops,forward_flops,steps', [
+    (None, 4247586816, 1415856640, 8779),
+    ([3, 7, 11, 15, 19, 23], 4430794752, 1476928512, 8416),
+])
+def test_budget_excludes_sink_softmax_work_and_counts_parameters(targets, flops, forward_flops, steps):
     args = dict(n_layer=24, n_head=12, n_kv_head=12, n_embd=1536,
                 sequence_len=2048, vocab_size=32768, window_pattern='SSSL', norm_value_input=True)
+    if targets is not None:
+        args['pooled_qk_target_layers'] = targets
     with torch.device('meta'):
         original = Model(Config(**args))
         sink = Model(Config(**args, attention_sink=True))
-    assert sink.estimate_flops() == original.estimate_flops() == 4247586816
-    assert sink.estimate_forward_flops() == original.estimate_forward_flops() == 1415856640
+    assert sink.estimate_flops() == original.estimate_flops() == flops
+    assert sink.estimate_forward_flops() == original.estimate_forward_flops() == forward_flops
     counts = sink.num_scaling_params()
-    assert counts['total'] == original.num_scaling_params()['total'] + 11 == 706609174
-    assert counts['scalars'] == 22
+    sink_count = len(sink.config.pooled_qk_target_layers)
+    assert counts['total'] == original.num_scaling_params()['total'] + sink_count
+    assert counts['scalars'] == 2 * sink_count
+    if targets is None:
+        assert counts['total'] == 706609174
     assert counts['transformer_matrices'] == original.num_scaling_params()['transformer_matrices']
-    assert round(3.91e19 / (sink.estimate_flops() * 1048576)) == 8779
+    assert round(3.91e19 / (sink.estimate_flops() * 1048576)) == steps
 
 
 @pytest.mark.parametrize('flags', [dict(attention_sink=1), dict(attention_sink=True, norm_value_input=False)])

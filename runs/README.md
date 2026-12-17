@@ -105,6 +105,10 @@ its gradient, and excludes sink scalars from matrix FLOPs. The extra parameters
 therefore do not change the calculated training horizon. This is not a claim of
 identical runtime. The sink flag defaults off, preserving legacy weights/configs.
 
+`single_qk_norm_input_l_only_6_attention_sink.sh` applies the same sink to
+the six-L normalized Emb control at indices 3,7,11,15,19,23. It adds six
+learned logits and retains the control's 8,416-step estimated-FLOP horizon.
+
 Repeated
 `--dependency /absolute/path` arguments record additional file/directory hashes.
 The ScalarRes shell recipe requires two ranks; the shared runner still takes
@@ -124,6 +128,18 @@ The environment and data remain external. Dataset verification checks shard
 paths, sizes, and modification times, not complete content hashes. Preparation
 does not install packages or download missing inputs. Changed source, settings,
 or dependencies require a new run; do not edit or relocate a saved snapshot.
+
+`baseline_l_only_6_attention_sink.sh` selects `gpt_base_no_embed_norm_attention_sink`
+with ordinary 12-head Q/K/V attention and one learned, zero-initialized sink
+logit per head at layers 3, 7, 11, 15, 19, and 23. These 72 FP32 scalars use
+the existing sink AdamW group (LR 0.001, no decay). All baseline matrices,
+normalizations, and residual/MLP structure remain; no Emb value branch or output
+scalar is added. Selected layers use differentiable chunked softmax and zero sink
+values. `attention_sink=False` retains baseline state-dict compatibility.
+The common matrix-FLOP budget excludes sink softmax work and resolves to 7,809
+steps; runtime can differ. This recipe keeps baseline microbatch 4 per GPU and
+prepares only by default. Use the shared runner to freeze it, and `test` without
+`--gpus` for CPU-only validation. Preparation does not queue or launch training.
 
 ## Check, test, launch, or wait
 
