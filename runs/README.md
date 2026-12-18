@@ -29,6 +29,81 @@ For a frozen research run, use [scripts/run.py](../scripts/run.py). It calls the
 same resolver, copies the current source, and generates one launcher per run.
 There is no `work/` dependency and no per-model preparation helper to write.
 
+## D28 equal-compute comparison
+
+[The D28 recipe](bov/d28_f8p97717e20/common.json) sets a common target of
+8.97717e20 estimated training FLOPs, 1,048,576 tokens per update, context 2,048,
+width 1,792, 14 ordinary heads, BF16, seed 42 and seven SSSL groups. Both models
+use raw embeddings in the initial residual. The single-head model uses normalized
+embedding values and one learned zero-value sink at each full-attention layer
+(3, 7, 11, 15, 19, 23, 27). All 21 short-window layers retain ordinary attention.
+
+With a 32,768-token vocabulary, the resolver rounds each budget to the closest
+whole optimizer step. Both recipes evaluate every 500 steps, save every 1,000
+steps, and evaluate and save at the end.
+
+| Shell recipe | Sequences per GPU | Steps | Training tokens |
+|---|---:|---:|---:|
+| `gpt_base_no_embed_norm.sh` | 4 | 116,232 | 121,878,085,632 |
+| `single_qk_norm_input_l_only_7_attention_sink.sh` | 2 | 125,215 | 131,297,443,840 |
+
+Preview both from the checkout without allocating GPUs or starting training.
+
+```bash
+export PYTHON=/hdd/mh3897/nanochat/.venv/bin/python
+recipes=runs/bov/d28_f8p97717e20
+for name in gpt_base_no_embed_norm single_qk_norm_input_l_only_7_attention_sink; do
+  "$recipes/$name.sh" --base-dir /local-ssd/mh3897 --gpu-count 2 --dry-run
+done
+```
+
+For frozen validation, use each script as `--recipe` in the preparation workflow
+below with distinct D28 run IDs. Finalize the shard list first. The loader cycles
+through the data if it runs out. At the observed D24 yield of about 45 million
+packed tokens per training shard, allow roughly 3,000 shards to cover the longer
+run in one pass. This is an estimate. Changing the shard list invalidates the
+saved input checks.
+
+### Resume an interrupted D28 run
+
+Prepare a **new** snapshot after finalizing the data inventory. Old frozen
+launchers keep their original behavior. For a prepared D28 run, use the saved
+launcher once per allocation, with two idle GPUs. Physical GPU IDs can change.
+
+```bash
+# First allocation
+"$run_dir/launch.sh" launch --gpus 2,3
+# After interruption, with a complete checkpoint
+"$run_dir/launch.sh" resume --gpus 2,3
+```
+
+The D28 recipes run until completion or external interruption. Periodic saves
+continue training. Resume appends to the log and continues the original FLOP
+budget, learning rate, momentum and weight decay schedules.
+
+Only `complete_<step>.json` marks a committed step. Each marker binds the frozen
+manifest to SHA-256 checksums for the model, metadata and every rank's optimizer
+and resume files. Resume verifies the frozen inputs and rechecks the GPUs. It
+selects the latest valid checkpoint, ignoring interrupted saves. An abrupt kill
+can lose work since the last commit. A run without a complete checkpoint cannot
+resume. Each successful save keeps the latest two committed sets plus every
+10,000-step milestone. The final set remains available. Older rolling checkpoints
+are removed only from the same run.
+
+The rank files preserve the next unread document offset, ordered packing buffer,
+already prefetched input/target batch, Python and NumPy random state, PyTorch CPU
+and local CUDA random state, and per-rank loop statistics. Evaluation already
+completed at the saved step is skipped. Use the same rank count, microbatch,
+model, tokenizer, shard inventory and software. Bitwise GPU arithmetic still
+depends on deterministic kernels. The trainer supports `--pause-at-step N` for
+a controlled test and `--resume-from-step N` for direct runs with the original
+settings. Use the launcher for frozen runs.
+
+`tests/test_exact_resume.py` uses temporary synthetic Parquet files and small
+models. Its default process test runs on CPU. Set `NANOCHAT_TEST_GPUS` to two
+available device IDs to exercise 100 BF16 updates with restarts at 30 and 70.
+The comparison runs without compilation to isolate checkpoint behavior.
+
 ## Prepare a new run
 
 Run from the BoV checkout with an existing environment, tokenizer, dataset, and
@@ -210,8 +285,8 @@ is not applied here. Passing checks for another model does not clear this blocke
 
 ## Outputs and existing runs
 
-Training logs are `<base-dir>/arch_d24/<run-id>_train.log`; checkpoints are
-`<base-dir>/base_checkpoints/<run-id>/`. The current recipe saves every 1,000 steps
+Training logs are `<base-dir>/arch_d<depth>/<run-id>_train.log`; checkpoints are
+`<base-dir>/base_checkpoints/<run-id>/`. The D24 recipe saves every 1,000 steps
 and at the end. The runner refuses existing training outputs and duplicate start
 attempts. The separate `resume` action supports exact runs only. Legacy checkpoints
 retain trainer-level approximate data resume with matching weights, metadata and

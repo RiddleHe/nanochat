@@ -122,7 +122,7 @@ def resolve(args):
         env={"NANOCHAT_BASE_DIR": str(base), "NANOCHAT_DTYPE": recipe["dtype"],
              "OMP_NUM_THREADS": "1", "PYTHONUNBUFFERED": "1", "PYTHONDONTWRITEBYTECODE": "1",
              "PYTHONPATH": str(REPO)},
-        training_log=str(base / "arch_d24" / f"{tag}_train.log"),
+        training_log=str(base / f"arch_d{train['depth']}" / f"{tag}_train.log"),
         checkpoint_dir=str(base / "base_checkpoints" / tag),
         gpu_count=args.gpu_count, probe_seconds=60, idle_wait_seconds=300,
         max_idle_memory_mib=100, max_idle_utilization=5,
