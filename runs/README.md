@@ -153,6 +153,7 @@ number of distinct devices must match the prepared GPU count.
 | `"$run_dir/launch.sh" test` | Run CPU model checks on an unused run. |
 | `"$run_dir/launch.sh" test --gpus 6,7` | Run CPU, single-GPU, and distributed checks using the selected devices. |
 | `"$run_dir/launch.sh" launch --gpus 6,7` | Recheck inputs and idle GPUs, rerun required model checks, then start training. |
+| `"$run_dir/launch.sh" resume --gpus 6,7` | Continue a started exact run from the latest valid checkpoint. |
 | `"$run_dir/launch.sh" wait --gpus 6,7 --after /absolute/prerequisite/run` | Wait for successful prerequisite completion and idle GPUs, then validate and launch. |
 
 `wait` runs in the foreground; it does not install a background service. Omit
@@ -212,9 +213,9 @@ is not applied here. Passing checks for another model does not clear this blocke
 Training logs are `<base-dir>/arch_d24/<run-id>_train.log`; checkpoints are
 `<base-dir>/base_checkpoints/<run-id>/`. The current recipe saves every 1,000 steps
 and at the end. The runner refuses existing training outputs and duplicate start
-attempts. It does not implement resume; trainer-level resume requires compatible
-model/config, metadata, and all optimizer shards, and cannot replay data/RNG
-state exactly. Non-d24 studies need a corresponding log-directory change.
+attempts. The separate `resume` action supports exact runs only. Legacy checkpoints
+retain trainer-level approximate data resume with matching weights, metadata and
+all optimizer shards. They lack the buffered data and random states for exact replay.
 
 Previously frozen external runs keep their own copied code, validation scripts,
 and launcher interfaces. Follow each run's saved manifest and instructions;

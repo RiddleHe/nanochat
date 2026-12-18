@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Prepare, check, test, launch, or wait for a saved training run.
+"""Prepare, check, test, launch, resume, or wait for a saved training run.
 
 Example (preparation only):
   python -m scripts.run prepare --recipe runs/bov/d24_f3p91e19/gpt_base_no_embed_norm.sh \
@@ -28,7 +28,10 @@ import tempfile
 import time
 
 REPO = Path(__file__).resolve().parents[1]
-RANK_ENV = ("RANK", "LOCAL_RANK", "WORLD_SIZE", "LOCAL_WORLD_SIZE", "GROUP_RANK",
+sys.path.insert(0, str(REPO))
+from nanochat.resume import latest_checkpoint
+
+RANK_ENV = ("NANOCHAT_RUN_ID", "RANK", "LOCAL_RANK", "WORLD_SIZE", "LOCAL_WORLD_SIZE", "GROUP_RANK",
             "ROLE_RANK", "ROLE_WORLD_SIZE", "MASTER_ADDR", "MASTER_PORT")
 
 
@@ -327,7 +330,7 @@ def dependency_ready(run):
     return True
 
 
-def validate(run, m, selected=None):
+def validate(run, m, selected=None, *, fresh=True):
     """Always refresh reports; bind evidence to the exact manifest and chosen GPUs."""
     reports = run / "checks" / datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
     reports.mkdir(parents=True)
@@ -359,7 +362,7 @@ def validate(run, m, selected=None):
             report = read(reports / f"{mode}.json")
             if report["status"] != "passed" or report["mode"] != mode:
                 raise RuntimeError(f"Invalid check report: {mode}")
-        verify(run)
+        verify(run, fresh=fresh)
         result["status"] = "passed"
     except BaseException as exc:
         result.update(status="failed", error=str(exc))
@@ -369,26 +372,58 @@ def validate(run, m, selected=None):
     return result
 
 
-def train(run, m, selected):
-    validate(run, m, selected)
-    verify(run)
+def resume_step(run, m):
+    if m.get("checkpoint_mode") != "exact" or not (run / "started.json").is_file():
+        raise ValueError("Resume requires an already started exact run")
+    if read(run / "status.json")["status"] == "completed":
+        raise ValueError("Run is already completed")
+    record = latest_checkpoint(m["checkpoint_dir"], m["gpu_count"], sha(run / "manifest.json"))
+    step = record["step"]
+    if not 0 < step < m["expected_steps"]:
+        raise ValueError("No remaining training at this checkpoint")
+    return step
+
+
+def train(run, m, selected, *, resuming=False):
+    command = list(m["command"])
+    step = 0
+    if resuming:
+        step = resume_step(run, m)
+        command[command.index("--resume-from-step=-1")] = f"--resume-from-step={step}"
+        validate(run, m, selected, fresh=False)
+    else:
+        validate(run, m, selected)
+    verify(run, fresh=not resuming)
     selected = select_gpus(",".join(x["uuid"] for x in selected), m["gpu_count"])
     if not idle(selected):
         raise RuntimeError("Selected GPUs became occupied during checks")
     env = clean_env(m, ",".join(x["uuid"] for x in selected))
     log_path = Path(m["training_log"])
     log_path.parent.mkdir(parents=True, exist_ok=True)
-    with (run / "started.json").open("x") as marker:
-        json.dump(dict(selected_gpus=selected, command=m["command"]), marker)
+    env["NANOCHAT_RUN_ID"] = sha(run / "manifest.json")
+    if not resuming:
+        with (run / "started.json").open("x") as marker:
+            json.dump(dict(selected_gpus=selected, command=command), marker)
     process = None
     try:
-        with log_path.open("x") as output:
-            process = subprocess.Popen(m["command"], cwd=m["repo"], env=env,
+        with log_path.open("a" if resuming else "x") as output:
+            if resuming:
+                print(f"\nResuming from committed step {step}", file=output, flush=True)
+            process = subprocess.Popen(command, cwd=m["repo"], env=env,
                                        stdout=output, stderr=subprocess.STDOUT, start_new_session=True)
-            status(run, "running", training_started=True, training_pid=process.pid, selected_gpus=selected)
+            status(run, "running", training_started=True, training_pid=process.pid,
+                   selected_gpus=selected, resume_from_step=step if resuming else None)
             code = process.wait()
         if code:
             raise RuntimeError(f"Trainer exited with code {code}")
+        if m.get("checkpoint_mode") == "exact":
+            record = latest_checkpoint(m["checkpoint_dir"], m["gpu_count"], env["NANOCHAT_RUN_ID"])
+            if record["paused"] and step < record["step"] < m["expected_steps"]:
+                status(run, "paused", training_started=True, step=record["step"], exit_code=0)
+                print(f"Paused at step {record['step']}. Continue with launch.sh resume --gpus ...")
+                return
+            if record["step"] != m["expected_steps"]:
+                raise ValueError("Missing committed final checkpoint")
         final_checkpoint(m)
         status(run, "completed", training_started=True, exit_code=0)
     except BaseException as exc:
@@ -401,7 +436,7 @@ def train(run, m, selected):
 
 def operate(args):
     run = args.run_dir.resolve()
-    verify(run, fresh=args.action != "check")
+    verify(run, fresh=args.action not in ("check", "resume"))
     if args.action == "check":
         print(f"Inputs verified: {run}; no GPU work or training started.")
         return
@@ -415,7 +450,7 @@ def operate(args):
 
 
 def operate_locked(args, run):
-    m = verify(run)
+    m = verify(run, fresh=args.action != "resume")
     if args.action == "test" and not args.gpus:
         print(json.dumps(validate(run, m), indent=2))
         return
@@ -463,6 +498,8 @@ def operate_locked(args, run):
             raise RuntimeError("Selected GPUs became occupied")
         if args.action == "test":
             print(json.dumps(validate(run, m, selected), indent=2))
+        elif args.action == "resume":
+            train(run, m, selected, resuming=True)
         else:
             status(run, "validating", training_started=False)
             train(run, m, selected)
@@ -483,7 +520,7 @@ def parser():
     p.add_argument("--target-layers", type=int, nargs="+",
                    help="Explicit zero-based embedding-value target indices")
     p.add_argument("--dependency", type=Path, action="append", default=[], help="Additional file/directory to hash and verify")
-    for action in ("check", "test", "launch", "wait"):
+    for action in ("check", "test", "launch", "resume", "wait"):
         command = commands.add_parser(action)
         if action != "check":
             command.add_argument("--gpus", help="Comma-separated physical indices or full GPU UUIDs; test defaults to CPU")

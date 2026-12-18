@@ -112,6 +112,7 @@ def resolve(args):
                 sources[str(path.relative_to(REPO))] = sha256(path)
     for name in ("pyproject.toml", "uv.lock"):
         sources[name] = sha256(REPO / name)
+    exact = train.get("checkpoint-mode") == "exact"
     return dict(
         schema_version=1, prepared_at=datetime.now(timezone.utc).isoformat(),
         repo=str(REPO), git_head=commit, recipe=str(args.recipe.resolve()),
@@ -132,7 +133,9 @@ def resolve(args):
         source_sha256=sources, tokenizer_sha256={str(p): sha256(p) for p in tokenizer_paths},
         dataset_inventory=inventory, training_shards=len(paths) - 1, validation_shard=paths[-1],
         runtime={"python": sys.version, "torch": torch.__version__},
-        resume_policy="Fresh run; complete model/meta/all-rank optimizer files required for any later resume. Exact data/RNG replay is not supported by this trainer.",
+        checkpoint_mode="exact" if exact else "legacy",
+        resume_policy=("Resume from the newest verified complete step with this manifest and GPU count."
+                       if exact else "Legacy checkpoint: approximate data position, RNG unavailable."),
     )
 
 

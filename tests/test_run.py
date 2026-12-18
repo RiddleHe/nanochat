@@ -267,3 +267,50 @@ def test_wait_requires_consecutive_idle_samples(saved, monkeypatch):
                               poll_seconds=1, idle_samples=3, timeout_seconds=30)
     run.operate(args)
     assert calls == [1, 1, 1, 1, 1, "launch"]
+
+
+def test_resume_requires_commit_and_appends_log(saved, monkeypatch):
+    from nanochat import resume
+    directory, m = saved
+    m.update(checkpoint_mode="exact", command=["python", "--model-type=example", "--resume-from-step=-1"])
+    run.write(directory / "manifest.json", m)
+    key = run.sha(directory / "manifest.json")
+    (directory / "manifest.sha256").write_text(key)
+    with pytest.raises(ValueError, match="started"):
+        run.resume_step(directory, m)
+    (directory / "started.json").touch()
+    log = Path(m["training_log"])
+    log.write_text("original log\n")
+    checkpoint = Path(m["checkpoint_dir"])
+    checkpoint.mkdir()
+
+    def commit(step):
+        for filename in resume.filenames(step, 2):
+            (checkpoint / filename).write_bytes(b"checkpoint")
+        resume.commit(checkpoint, step, 2, key, True, 2, 10)
+
+    commit(2)
+    (checkpoint / "model_000003.pt").touch()
+    run.status(directory, "failed", training_started=True)
+    gpu = dict(uuid="GPU-test", memory_mib=0, utilization=0, compute_process=False)
+    monkeypatch.setattr(run, "select_gpus", lambda *a: [gpu, dict(gpu, uuid="GPU-other")])
+    monkeypatch.setattr(run, "validate", lambda *a, **kw: run.verify(directory, fresh=kw["fresh"]))
+
+    class Child:
+        pid = 123
+        def __init__(self, command, **kwargs):
+            assert "--resume-from-step=2" in command and "--resume-from-step=-1" not in command
+            assert kwargs["env"]["NANOCHAT_RUN_ID"] == key
+        def wait(self):
+            commit(4)
+            return 0
+    monkeypatch.setattr(run.subprocess, "Popen", Child)
+    run.operate(argparse.Namespace(action="resume", run_dir=directory, gpus="0,1"))
+    assert log.read_text().startswith("original log\n")
+    assert run.read(directory / "status.json")["status"] == "paused"
+    assert run.resume_step(directory, m) == 4
+    with pytest.raises(FileExistsError):
+        run.verify(directory)
+    run.status(directory, "completed")
+    with pytest.raises(ValueError, match="completed"):
+        run.resume_step(directory, m)
