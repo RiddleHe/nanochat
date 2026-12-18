@@ -16,6 +16,8 @@ os.environ["PYTORCH_ALLOC_CONF"] = "expandable_segments:True"
 import gc
 import json
 import time
+import random
+import numpy as np
 import math
 import argparse
 from dataclasses import asdict
@@ -30,7 +32,9 @@ from nanochat.model_registry import get_model
 from nanochat.dataloader import tokenizing_distributed_data_loader_bos_bestfit, tokenizing_distributed_data_loader_with_state_bos_bestfit
 from nanochat.common import compute_init, compute_cleanup, print0, DummyWandb, print_banner, get_base_dir, autodetect_device_type, get_peak_flops, COMPUTE_DTYPE, COMPUTE_DTYPE_REASON, is_ddp_initialized
 from nanochat.tokenizer import get_tokenizer, get_token_bytes
-from nanochat.checkpoint_manager import save_checkpoint, load_checkpoint
+from nanochat.checkpoint_manager import (save_checkpoint, load_checkpoint, training_identity,
+    save_exact_checkpoint, load_exact_state, capture_rng, restore_rng)
+from nanochat.dataloader import snapshot_loader
 from nanochat.loss_eval import evaluate_bpb
 from nanochat.engine import Engine
 from nanochat.flash_attention import HAS_FA3
@@ -74,6 +78,10 @@ parser.add_argument("--warmup-steps", type=int, default=40, help="number of step
 parser.add_argument("--warmdown-ratio", type=float, default=0.65, help="ratio of iterations for LR warmdown")
 parser.add_argument("--final-lr-frac", type=float, default=0.05, help="final LR as fraction of initial LR")
 parser.add_argument("--resume-from-step", type=int, default=-1, help="resume training from this step (-1 = disable)")
+parser.add_argument("--checkpoint-mode", choices=["legacy", "exact"], default="legacy")
+parser.add_argument("--pause-at-step", type=int, default=-1, help="Pause after this many total updates")
+parser.add_argument("--keep-last", type=int, default=0, help="Rolling exact checkpoints (0 keeps all)")
+parser.add_argument("--milestone-every", type=int, default=0, help="Always retain these saved steps")
 # Evaluation
 parser.add_argument("--eval-every", type=int, default=250, help="evaluate val bpb every N steps (-1 = disable)")
 parser.add_argument("--eval-tokens", type=int, default=80*524288, help="number of tokens to evaluate val loss on")
@@ -85,12 +93,24 @@ parser.add_argument("--save-every", type=int, default=-1, help="save checkpoints
 parser.add_argument("--model-tag", type=str, default=None, help="override model tag for checkpoint directory name")
 args = parser.parse_args()
 user_config = vars(args).copy()  # for logging
+exact = args.checkpoint_mode == "exact"
+if args.keep_last < 0 or args.milestone_every < 0:
+    parser.error("Invalid checkpoint retention settings")
+if args.pause_at_step != -1 and args.pause_at_step <= max(args.resume_from_step, 0):
+    parser.error("Pause step must be after the resumed step")
+if not exact and (args.pause_at_step != -1 or args.keep_last or args.milestone_every):
+    parser.error("Pausing and retention require --checkpoint-mode=exact")
 # -----------------------------------------------------------------------------
 # Compute init and wandb logging
 
 device_type = autodetect_device_type() if args.device_type == "" else args.device_type
 ddp, ddp_rank, ddp_local_rank, ddp_world_size, device = compute_init(device_type)
 master_process = ddp_rank == 0 # this process will do logging, checkpointing etc.
+if exact:
+    if device.type not in ("cpu", "cuda") or (ddp_world_size > 1 and not is_ddp_initialized()):
+        raise ValueError("Exact resume requires one CPU or initialized CUDA ranks")
+    random.seed(42 + ddp_rank)
+    np.random.seed(42 + ddp_rank)
 synchronize = torch.cuda.synchronize if device_type == "cuda" else lambda: None
 get_max_memory = torch.cuda.max_memory_allocated if device_type == "cuda" else lambda: 0
 if device_type == "cuda":
@@ -168,9 +188,22 @@ base_dir = get_base_dir()
 output_dirname = args.model_tag if args.model_tag else f"d{args.depth}" # e.g. d12
 checkpoint_dir = os.path.join(base_dir, "base_checkpoints", output_dirname)
 resuming = args.resume_from_step != -1
+resume_state = None
+if exact:
+    identity = training_identity(args, model_config_kwargs, ddp_world_size, device, COMPUTE_DTYPE)
+    run_id = os.environ.get("NANOCHAT_RUN_ID", identity)
+    if resuming:
+        resume_state = load_exact_state(checkpoint_dir, args.resume_from_step, ddp_rank, ddp_world_size,
+                                        run_id, identity)
+    elif os.path.isdir(checkpoint_dir) and os.listdir(checkpoint_dir):
+        raise FileExistsError(f"Refusing to overwrite existing checkpoints in {checkpoint_dir}")
 if resuming:
     print0(f"Resuming optimization from step {args.resume_from_step}")
     model_data, optimizer_data, meta_data = load_checkpoint(checkpoint_dir, args.resume_from_step, device, load_optimizer=True, rank=ddp_rank)
+    if meta_data["step"] != args.resume_from_step or bool(meta_data.get("resume_version")) != exact:
+        raise ValueError("Checkpoint step or resume mode mismatch")
+    if not exact:
+        print0("Legacy resume: approximate dataset position, RNG state unavailable")
     model.load_state_dict(model_data, strict=True, assign=True)
     del model_data # free up this memory after the copy
 
@@ -338,13 +371,22 @@ if resuming:
 scaler = torch.amp.GradScaler() if COMPUTE_DTYPE == torch.float16 else None
 if scaler is not None:
     print0("GradScaler enabled for fp16 training")
+    if resume_state is not None:
+        scaler.load_state_dict(resume_state["scaler"])
 
 # -----------------------------------------------------------------------------
 # Initialize the DataLoaders for train/val
 dataloader_resume_state_dict = None if not resuming else meta_data["dataloader_state_dict"]
-train_loader = tokenizing_distributed_data_loader_with_state_bos_bestfit(tokenizer, args.device_batch_size, args.max_seq_len, split="train", device=device, resume_state_dict=dataloader_resume_state_dict)
+if resume_state is not None:
+    dataloader_resume_state_dict = resume_state["loader"]
+train_loader = tokenizing_distributed_data_loader_with_state_bos_bestfit(tokenizer, args.device_batch_size, args.max_seq_len, split="train", device=device, resume_state_dict=dataloader_resume_state_dict, exact=exact)
 build_val_loader = lambda: tokenizing_distributed_data_loader_bos_bestfit(tokenizer, args.device_batch_size, args.max_seq_len, split="val", device=device)
-x, y, dataloader_state_dict = next(train_loader) # kick off load of the very first batch of data
+if resume_state is None:
+    x, y, dataloader_state_dict = next(train_loader)
+else:
+    # This microbatch was packed before the checkpoint. Calling next() here would skip it.
+    x, y = (dataloader_resume_state_dict[k].to(device) for k in ("x", "y"))
+    dataloader_state_dict = dataloader_resume_state_dict
 
 # -----------------------------------------------------------------------------
 # Calculate the number of iterations we will train for and set up the various schedulers
@@ -411,7 +453,9 @@ if not resuming:
     total_training_time = 0 # total wall-clock time of training
 else:
     step = meta_data["step"]
-    loop_state = meta_data["loop_state"]
+    loop_state = resume_state["loop"] if exact else meta_data["loop_state"]
+    if not 0 <= step < num_iterations:
+        raise ValueError("Resume step outside the unfinished training horizon")
     val_bpb = meta_data["val_bpb"]
     min_val_bpb = loop_state["min_val_bpb"]
     smooth_train_loss = loop_state["smooth_train_loss"]
@@ -426,13 +470,18 @@ print0(f"Tokens / micro-batch / rank: {args.device_batch_size} x {args.max_seq_l
 print0(f"Tokens / micro-batch: {world_tokens_per_fwdbwd:,}")
 print0(f"Total batch size {total_batch_size:,} => gradient accumulation steps: {grad_accum_steps}")
 
+if resume_state is not None:
+    restore_rng(resume_state["rng"], device)
+    del resume_state, dataloader_resume_state_dict
+
 # Go!
 while True:
+    restored_boundary = exact and step == args.resume_from_step
     last_step = step == num_iterations # loop runs num_iterations+1 times so that we can eval/save at the end
     flops_so_far = num_flops_per_token * total_batch_size * step
 
     # once in a while: evaluate the val bpb (all ranks participate)
-    if args.eval_every > 0 and (last_step or step % args.eval_every == 0):
+    if not restored_boundary and args.eval_every > 0 and (last_step or step % args.eval_every == 0):
         model.eval()
         val_loader = build_val_loader()
         eval_steps = args.eval_tokens // (args.device_batch_size * args.max_seq_len * ddp_world_size)
@@ -453,7 +502,7 @@ while True:
     # use the original uncompiled model because the inputs keep changing shape
     # disable FP8 for evaluation to use BF16 for more consistent/accurate results
     results = {}
-    if args.core_metric_every > 0 and (last_step or (step > 0 and step % args.core_metric_every == 0)):
+    if not restored_boundary and args.core_metric_every > 0 and (last_step or (step > 0 and step % args.core_metric_every == 0)):
         model.eval()
         with disable_fp8(orig_model):
             results = evaluate_core(orig_model, tokenizer, device, max_per_task=args.core_metric_max_per_task)
@@ -468,7 +517,7 @@ while True:
 
     # once in a while: sample from the model (only on master process)
     # use the original uncompiled model because the inputs keep changing shape
-    if args.sample_every > 0 and master_process and (last_step or (step > 0 and step % args.sample_every == 0)):
+    if not restored_boundary and args.sample_every > 0 and master_process and (last_step or (step > 0 and step % args.sample_every == 0)):
         model.eval()
         prompts = [
             "The capital of France is",
@@ -487,33 +536,34 @@ while True:
             print0(tokenizer.decode(sample[0]))
         model.train()
 
-    # save checkpoint: at the end of the run, or every save_every steps, except at the first step or the resume step
-    if last_step or (step > 0 and step != args.resume_from_step and args.save_every > 0 and step % args.save_every == 0):
-        save_checkpoint(
-            checkpoint_dir,
-            step,
-            orig_model.state_dict(), # model parameters
-            optimizer.state_dict(), # optimizer state
-            { # metadata saved as json
-                "step": step,
-                "val_bpb": val_bpb, # loss at last step
-                "model_type": args.model_type,
-                "model_config": model_config_kwargs,
-                "user_config": user_config, # inputs to the training script
-                "device_batch_size": args.device_batch_size,
-                "max_seq_len": args.max_seq_len,
-                "total_batch_size": total_batch_size,
-                "dataloader_state_dict": dataloader_state_dict,
-                "loop_state": { # all loop state (other than step) so that we can resume training
-                    "min_val_bpb": min_val_bpb,
-                    "smooth_train_loss": smooth_train_loss,
-                    "total_training_time": total_training_time,
-                },
-            },
-            rank=ddp_rank,
-        )
+    # Only an explicit step request stops a run at an optimizer boundary.
+    pause = not last_step and step == args.pause_at_step
 
-    # termination conditions (TODO: possibly also add loss explosions etc.)
+    periodic = step > 0 and step != args.resume_from_step and args.save_every > 0 and step % args.save_every == 0
+    if last_step or pause or periodic:
+        loop = dict(min_val_bpb=min_val_bpb, smooth_train_loss=smooth_train_loss,
+                    total_training_time=total_training_time)
+        meta = dict(step=step, val_bpb=val_bpb, model_type=args.model_type,
+                    model_config=model_config_kwargs, user_config=user_config,
+                    device_batch_size=args.device_batch_size, max_seq_len=args.max_seq_len,
+                    total_batch_size=total_batch_size, loop_state=loop,
+                    dataloader_state_dict={k: dataloader_state_dict[k] for k in ("pq_idx", "rg_idx", "epoch")})
+        if exact:
+            state = dict(loader=snapshot_loader(dataloader_state_dict, x, y), rng=capture_rng(device),
+                         loop=loop, scaler=scaler.state_dict() if scaler is not None else None)
+            save_exact_checkpoint(checkpoint_dir, step, orig_model.state_dict(), optimizer.state_dict(), meta,
+                                  rank=ddp_rank, world=ddp_world_size, run_id=run_id, identity=identity,
+                                  state=state, paused=pause, keep_last=args.keep_last,
+                                  milestone_every=args.milestone_every)
+            del state
+        else:
+            save_checkpoint(checkpoint_dir, step, orig_model.state_dict(), optimizer.state_dict(), meta, rank=ddp_rank)
+
+    if pause:
+        print0(f"Paused after {step} of {num_iterations} updates")
+        wandb_run.finish()
+        compute_cleanup()
+        raise SystemExit(0)
     if last_step:
         break
 
