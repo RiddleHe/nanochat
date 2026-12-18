@@ -22,11 +22,11 @@ import pyarrow.parquet as pq
 from nanochat.common import get_dist_info
 from nanochat.dataset import list_parquet_files
 
-def _document_batches(split, resume_state_dict, tokenizer_batch_size):
+def _document_batches(split, resume_state_dict, tokenizer_batch_size, *, exact=False):
     """
     Infinite iterator over document batches (list of text strings) from parquet files.
 
-    Handles DDP sharding and approximate resume. Each yield is (text_batch, (pq_idx, rg_idx, epoch))
+    Shard row groups by rank. Exact cursors include the next document offset.
     where text_batch is a list of document strings, indices track position for resumption,
     and epoch counts how many times we've cycled through the dataset (starts at 1).
     """
@@ -40,6 +40,7 @@ def _document_batches(split, resume_state_dict, tokenizer_batch_size):
     resume_pq_idx = resume_state_dict["pq_idx"] if resume_state_dict is not None else 0
     resume_rg_idx = resume_state_dict["rg_idx"] if resume_state_dict is not None else None
     resume_epoch = resume_state_dict.get("epoch", 1) if resume_state_dict is not None else 1
+    offset = resume_state_dict["offset"] if exact and resume_state_dict else 0
     first_pass = True
     pq_idx = resume_pq_idx
     epoch = resume_epoch
@@ -49,22 +50,27 @@ def _document_batches(split, resume_state_dict, tokenizer_batch_size):
         while pq_idx < len(parquet_paths):
             filepath = parquet_paths[pq_idx]
             pf = pq.ParquetFile(filepath)
-            # Start from resume point if resuming on same file, otherwise from DDP rank
-            if first_pass and (resume_rg_idx is not None) and (pq_idx == resume_pq_idx):
-                base_idx = resume_rg_idx // ddp_world_size
-                base_idx += 1  # advance by 1 so we don't repeat data after resuming
-                rg_idx = base_idx * ddp_world_size + ddp_rank
-                if rg_idx >= pf.num_row_groups:
-                    pq_idx += 1
-                    continue
-                resume_rg_idx = None  # only do this once
-            else:
-                rg_idx = ddp_rank
+            rg_idx = ddp_rank
+            if resume_rg_idx is not None:
+                if exact:
+                    if resume_rg_idx % ddp_world_size != ddp_rank or not 0 <= resume_rg_idx < pf.num_row_groups:
+                        raise ValueError("Cursor does not belong to this rank or shard")
+                    rg_idx = resume_rg_idx
+                else:
+                    # Legacy rank-zero metadata only identified a row group.
+                    rg_idx = (resume_rg_idx // ddp_world_size + 1) * ddp_world_size + ddp_rank
+                resume_rg_idx = None
             while rg_idx < pf.num_row_groups:
-                rg = pf.read_row_group(rg_idx)
-                batch = rg.column('text').to_pylist()
-                for i in range(0, len(batch), tokenizer_batch_size):
-                    yield batch[i:i+tokenizer_batch_size], (pq_idx, rg_idx, epoch)
+                batch = pf.read_row_group(rg_idx, columns=["text"]).column("text").to_pylist()
+                if not 0 <= offset <= len(batch):
+                    raise ValueError("Invalid resume document offset")
+                for i in range(offset, len(batch), tokenizer_batch_size):
+                    docs = batch[i:i+tokenizer_batch_size]
+                    cursor = (pq_idx, rg_idx, epoch)
+                    if exact:
+                        cursor += (i + len(docs),)
+                    yield docs, cursor
+                offset = 0
                 rg_idx += ddp_world_size
             pq_idx += 1
         first_pass = False
@@ -75,7 +81,7 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
     tokenizer, B, T, split,
     tokenizer_threads=4, tokenizer_batch_size=128,
     device="cuda", resume_state_dict=None,
-    buffer_size=1000
+    buffer_size=1000, exact=False
 ):
     """
     BOS-aligned dataloader with Best-Fit Cropping.
@@ -96,14 +102,20 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
     assert split in ["train", "val"], "split must be 'train' or 'val'"
 
     row_capacity = T + 1
-    batches = _document_batches(split, resume_state_dict, tokenizer_batch_size)
+    batches = _document_batches(split, resume_state_dict, tokenizer_batch_size, exact=exact)
     bos_token = tokenizer.get_bos_token_id()
     doc_buffer = []
-    pq_idx, rg_idx, epoch = 0, 0, 1
+    pq_idx, rg_idx, epoch, offset = 0, 0, 1, 0
+    if exact and resume_state_dict is not None:
+        pq_idx, rg_idx, epoch, offset = (resume_state_dict[k] for k in ("pq_idx", "rg_idx", "epoch", "offset"))
+        doc_buffer = [doc.tolist() for doc in resume_state_dict["tokens"].split(resume_state_dict["lengths"])]
 
     def refill_buffer():
-        nonlocal pq_idx, rg_idx, epoch
-        doc_batch, (pq_idx, rg_idx, epoch) = next(batches)
+        nonlocal pq_idx, rg_idx, epoch, offset
+        doc_batch, cursor = next(batches)
+        pq_idx, rg_idx, epoch = cursor[:3]
+        if exact:
+            offset = cursor[3]
         token_lists = tokenizer.encode(doc_batch, prepend=bos_token, num_threads=tokenizer_threads)
         for tokens in token_lists:
             doc_buffer.append(tokens)
@@ -157,6 +169,9 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
         state_dict = {"pq_idx": pq_idx, "rg_idx": rg_idx, "epoch": epoch}
 
         # Single HtoD copy into persistent GPU buffer and yield
+        if exact:
+            # Borrow the list until next(). Copy only at checkpoint boundaries.
+            state_dict.update(offset=offset, doc_buffer=doc_buffer)
         gpu_buffer.copy_(cpu_buffer, non_blocking=use_cuda)
         yield inputs, targets, state_dict
 
@@ -164,3 +179,12 @@ def tokenizing_distributed_data_loader_bos_bestfit(*args, **kwargs):
     """Helper that omits state_dict from yields."""
     for inputs, targets, state_dict in tokenizing_distributed_data_loader_with_state_bos_bestfit(*args, **kwargs):
         yield inputs, targets
+
+
+def snapshot_loader(state, x, y):
+    """Freeze the ordered packing buffer and the batch already fetched by the trainer."""
+    docs = state["doc_buffer"]
+    return dict(pq_idx=state["pq_idx"], rg_idx=state["rg_idx"], epoch=state["epoch"],
+                offset=state["offset"], lengths=[len(doc) for doc in docs],
+                tokens=torch.tensor([t for doc in docs for t in doc], dtype=torch.int32),
+                x=x.detach().to("cpu", copy=True), y=y.detach().to("cpu", copy=True))

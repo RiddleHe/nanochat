@@ -4,10 +4,13 @@ Utilities for saving and loading model/optim/state checkpoints.
 import os
 import re
 import glob
+import hashlib
+from pathlib import Path
 import json
 import logging
 import torch
 
+from nanochat import resume
 from nanochat.common import get_base_dir
 from nanochat.model_registry import get_model
 from nanochat.tokenizer import get_tokenizer
@@ -195,3 +198,77 @@ def load_optimizer_state(source, device, rank, model_tag=None, step=None):
     log0(f"Loading optimizer state from {optimizer_path}")
     optimizer_data = torch.load(optimizer_path, map_location=device)
     return optimizer_data
+
+
+# Exact training resume. Keep the legacy save/load interface for inference and old runs.
+def capture_rng(device):
+    import random
+    import numpy as np
+    kind, keys, pos, has_gauss, cached = np.random.get_state()
+    # Plain types and tensors keep the sidecar compatible with weights_only=True.
+    return dict(python=random.getstate(), numpy=(kind, keys.tolist(), pos, has_gauss, cached),
+                cpu=torch.get_rng_state(),
+                cuda=torch.cuda.get_rng_state(device) if device.type == "cuda" else None)
+
+
+def restore_rng(state, device):
+    import random
+    import numpy as np
+    random.setstate(state["python"])
+    np.random.set_state(state["numpy"])
+    torch.set_rng_state(state["cpu"])
+    if device.type == "cuda":
+        torch.cuda.set_rng_state(state["cuda"], device)
+
+
+def training_identity(args, config, world, device, dtype):
+    """Bind direct runs to their settings and inputs. Frozen runs also pin source and environment."""
+    from nanochat.dataset import list_parquet_files
+    options = {k: v for k, v in vars(args).items()
+               if k not in ("resume_from_step", "pause_at_step")}
+    inputs = []
+    for name in list_parquet_files():
+        info = os.stat(name)
+        inputs.append((name, info.st_size, info.st_mtime_ns))
+    tokenizer = Path(get_base_dir()) / "tokenizer"
+    payload = dict(options=options, config=config, world=world, device=device.type, dtype=str(dtype),
+                   data=inputs, tokenizer=[resume.digest(tokenizer / f) for f in ("tokenizer.pkl", "token_bytes.pt")])
+    return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
+
+
+def save_exact_checkpoint(checkpoint_dir, step, model_data, optimizer_data, meta_data, *, rank, world,
+                          run_id, identity, state, paused, keep_last, milestone_every):
+    """Publish the commit marker only when every rank has saved its optimizer and stream."""
+    directory = Path(checkpoint_dir)
+    directory.mkdir(parents=True, exist_ok=True)
+    if rank == 0:
+        # A retry may be repairing a corrupt, previously committed step.
+        resume.marker(directory, step).unlink(missing_ok=True)
+    if world > 1:
+        torch.distributed.barrier()
+    if rank == 0:
+        resume.publish(directory / f"model_{step:06d}.pt", lambda out: torch.save(model_data, out))
+        meta_data["resume_version"] = 1
+        resume.publish(directory / f"meta_{step:06d}.json", lambda out: out.write(json.dumps(meta_data).encode()))
+    resume.publish(directory / f"optim_{step:06d}_rank{rank}.pt", lambda out: torch.save(optimizer_data, out))
+    state.update(step=step, rank=rank, world=world, identity=identity)
+    resume.publish(directory / f"resume_{step:06d}_rank{rank}.pt", lambda out: torch.save(state, out))
+    if world > 1:
+        torch.distributed.barrier()
+    if rank == 0:
+        resume.commit(directory, step, world, run_id, paused, keep_last, milestone_every)
+        log0(f"Committed exact checkpoint at step {step}")
+    if world > 1:
+        torch.distributed.barrier()
+
+
+def load_exact_state(directory, step, rank, world, run_id, identity):
+    if rank == 0:
+        resume.verify_checkpoint(directory, step, world, run_id)
+    if world > 1:
+        torch.distributed.barrier()
+    state = torch.load(Path(directory) / f"resume_{step:06d}_rank{rank}.pt",
+                       map_location="cpu", weights_only=True)
+    if (state["step"], state["rank"], state["world"], state["identity"]) != (step, rank, world, identity):
+        raise ValueError("Resume settings, rank, data or tokenizer changed")
+    return state
